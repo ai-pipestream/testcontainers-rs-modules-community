@@ -9,12 +9,12 @@ const NAME: &str = "rustfs/rustfs";
 const TAG: &str = "1.0.7";
 const DIGEST: &str = "sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
 
-const API_PORT: ContainerPort = ContainerPort::Tcp(9000);
-const CONSOLE_PORT: ContainerPort = ContainerPort::Tcp(9001);
+pub(crate) const API_PORT: ContainerPort = ContainerPort::Tcp(9000);
+pub(crate) const CONSOLE_PORT: ContainerPort = ContainerPort::Tcp(9001);
 
-const DEFAULT_ACCESS_KEY: &str = "rustfsadmin";
-const DEFAULT_SECRET_KEY: &str = "rustfsadmin";
-const DEFAULT_REGION: &str = "us-east-1";
+pub(crate) const DEFAULT_ACCESS_KEY: &str = "rustfsadmin";
+pub(crate) const DEFAULT_SECRET_KEY: &str = "rustfsadmin";
+pub(crate) const DEFAULT_REGION: &str = "us-east-1";
 
 /// The access key and secret key used by an S3 client to authenticate with RustFS.
 #[derive(Clone, PartialEq, Eq)]
@@ -76,7 +76,8 @@ impl Default for RustFSCredentials {
 /// and [`RustFS::with_server_domains`] set the matching `RUSTFS_*` environment variables.
 /// The defaults are access key `rustfsadmin`, secret key `rustfsadmin`, region `us-east-1`,
 /// the console enabled, and no server domains. Configure S3 clients for path-style
-/// addressing unless server domains are set.
+/// addressing unless server domains are set. [`RustFSConnectionInfo`] reads the
+/// endpoints of a running container.
 ///
 /// # Example
 /// ```
@@ -242,6 +243,9 @@ impl Image for RustFS {
         &[API_PORT, CONSOLE_PORT]
     }
 }
+
+mod connection;
+pub use connection::RustFSConnectionInfo;
 
 #[cfg(test)]
 mod tests {
