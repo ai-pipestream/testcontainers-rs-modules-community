@@ -1540,6 +1540,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_info_reads_minio_credentials(
+    ) -> Result<(), Box<dyn std::error::Error + 'static>> {
+        let node = RustFS::default()
+            .with_env_var("MINIO_ACCESS_KEY", "minio-access-key")
+            .with_env_var("MINIO_SECRET_KEY", "minio-secret-key")
+            .start()
+            .await?;
+        let connection = RustFSConnectionInfo::from_async_container(&node).await?;
+
+        assert_eq!(
+            connection.credentials(),
+            &RustFSCredentials::new("minio-access-key", "minio-secret-key")
+        );
+        assert_s3_access(&connection).await
+    }
+
+    #[tokio::test]
+    async fn connection_info_reads_credential_flags(
+    ) -> Result<(), Box<dyn std::error::Error + 'static>> {
+        let node = RustFS::default()
+            .with_credentials("env-access-key", "env-secret-key")
+            .with_cmd([
+                "--access-key",
+                "flag-access-key",
+                "--secret-key",
+                "flag-secret-key",
+                "/data",
+            ])
+            .start()
+            .await?;
+        let connection = RustFSConnectionInfo::from_async_container(&node).await?;
+
+        assert_eq!(
+            connection.credentials(),
+            &RustFSCredentials::new("flag-access-key", "flag-secret-key")
+        );
+        assert_s3_access(&connection).await
+    }
+
+    #[tokio::test]
+    async fn connection_info_reads_credential_file_flag(
+    ) -> Result<(), Box<dyn std::error::Error + 'static>> {
+        let node = RustFS::default()
+            .with_copy_to(
+                "/run/secrets/rustfs_secret_key",
+                b"flag-file-secret\n".to_vec(),
+            )
+            .with_cmd([
+                "--access-key=flag-access-key",
+                "--secret-key-file",
+                "/run/secrets/rustfs_secret_key",
+                "/data",
+            ])
+            .start()
+            .await?;
+        let connection = RustFSConnectionInfo::from_async_container(&node).await?;
+
+        assert_eq!(
+            connection.credentials(),
+            &RustFSCredentials::new("flag-access-key", "flag-file-secret")
+        );
+        assert_s3_access(&connection).await
+    }
+
+    #[tokio::test]
+    async fn connection_info_with_blank_console_address(
+    ) -> Result<(), Box<dyn std::error::Error + 'static>> {
+        let node = RustFS::default()
+            .with_env_var("RUSTFS_CONSOLE_ADDRESS", "")
+            .start()
+            .await?;
+        assert!(node.image().console_enabled());
+        assert!(node.get_endpoint(CONSOLE_PORT).await.is_ok());
+
+        let connection = RustFSConnectionInfo::from_async_container(&node).await?;
+        assert_eq!(connection.console_endpoint(), None);
+        assert_s3_access(&connection).await
+    }
+
+    #[tokio::test]
     async fn connection_info_without_published_console(
     ) -> Result<(), Box<dyn std::error::Error + 'static>> {
         let node = RustFS::default()
