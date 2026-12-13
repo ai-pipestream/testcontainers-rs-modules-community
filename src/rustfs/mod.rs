@@ -285,8 +285,8 @@ impl Image for RustFS {
 ///   with [`ImageExt::with_cmd`](testcontainers::ImageExt::with_cmd).
 /// - The region comes from `RUSTFS_REGION` or, when that is unset, `MINIO_REGION`.
 ///   `--region` takes precedence over both.
-/// - The console is reported when `RUSTFS_CONSOLE_ENABLE` is true, `RUSTFS_CONSOLE_ADDRESS`
-///   is not blank, and its port is published. A blank address means the console is not
+/// - The console is reported when `RUSTFS_CONSOLE_ENABLE` is true or unset, which matches
+///   the RustFS default, `RUSTFS_CONSOLE_ADDRESS` is not blank, and its port is published. A blank address means the console is not
 ///   listening. A container that publishes only the S3 port has no console endpoint.
 ///
 /// The environment, the server command line, and any credential files are read by
@@ -593,10 +593,10 @@ impl Settings {
         let mut env = apply_external_env_mapping(env);
         apply_command_line(&mut env, args)?;
         let api_port = address_port(&env, "RUSTFS_ADDRESS", API_PORT)?;
-        let console_port = if env
+        let console_enabled = env
             .get("RUSTFS_CONSOLE_ENABLE")
-            .is_some_and(|value| is_truthy(value))
-        {
+            .is_none_or(|value| is_truthy(value));
+        let console_port = if console_enabled {
             match env.get("RUSTFS_CONSOLE_ADDRESS") {
                 Some(address) if address.trim().is_empty() => None,
                 _ => Some(address_port(&env, "RUSTFS_CONSOLE_ADDRESS", CONSOLE_PORT)?),
@@ -1259,6 +1259,26 @@ mod tests {
     }
 
     #[test]
+    fn console_is_enabled_unless_the_environment_turns_it_off() -> Result<(), RustFSConnectionError>
+    {
+        let settings = settings_from(&HashMap::new())?;
+        assert_eq!(settings.console_port, Some(CONSOLE_PORT));
+
+        let settings = settings_from(&env(&[("RUSTFS_CONSOLE_ADDRESS", ":9101")]))?;
+        assert_eq!(settings.console_port, Some(ContainerPort::Tcp(9101)));
+
+        let settings = settings_from(&env(&[("RUSTFS_CONSOLE_ENABLE", "false")]))?;
+        assert_eq!(settings.console_port, None);
+
+        let settings = Settings::from_env(
+            &env(&[("RUSTFS_CONSOLE_ENABLE", "false")]),
+            &command(b"/usr/bin/rustfs\0--console-enable\0/data\0"),
+        )?;
+        assert_eq!(settings.console_port, Some(CONSOLE_PORT));
+        Ok(())
+    }
+
+    #[test]
     fn settings_copy_minio_address_and_region() -> Result<(), RustFSConnectionError> {
         let settings = settings_from(&env(&[
             ("MINIO_ADDRESS", ":9100"),
@@ -1381,7 +1401,12 @@ mod tests {
             );
         }
         // The console address is only read when the console is enabled.
-        assert!(settings_from(&env(&[("RUSTFS_CONSOLE_ADDRESS", "bad")])).is_ok());
+        assert!(settings_from(&env(&[
+            ("RUSTFS_CONSOLE_ENABLE", "false"),
+            ("RUSTFS_CONSOLE_ADDRESS", "bad")
+        ]))
+        .is_ok());
+        assert!(settings_from(&env(&[("RUSTFS_CONSOLE_ADDRESS", "bad")])).is_err());
     }
 
     #[test]
