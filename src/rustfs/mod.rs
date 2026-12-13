@@ -269,16 +269,24 @@ impl Image for RustFS {
 /// as well as the typed [`RustFS`] settings:
 ///
 /// - The API and console ports come from `RUSTFS_ADDRESS` and `RUSTFS_CONSOLE_ADDRESS`.
+///   `MINIO_ADDRESS` and `MINIO_CONSOLE_ADDRESS` supply them when the `RUSTFS_` name is
+///   unset, the same copy that applies to the keys below.
 /// - Each key comes from `RUSTFS_ACCESS_KEY` or `RUSTFS_SECRET_KEY`, or the file named
 ///   by its `_FILE` variant. `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, and their `_FILE`
 ///   forms supply that value when the `RUSTFS_` name is unset, which is the copy
 ///   RustFS 1.0.7 makes before it reads credentials. An explicit `RUSTFS_` value stays
 ///   ahead of the `MINIO_` one. The fallbacks are `RUSTFS_ROOT_USER`/`RUSTFS_ROOT_PASSWORD`,
 ///   then `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`, then the built-in `rustfsadmin`.
-/// - The region comes from a `--region` argument on the server command when one is
-///   present, and otherwise from `RUSTFS_REGION`.
-/// - The console is reported when `RUSTFS_CONSOLE_ENABLE` is true, `RUSTFS_CONSOLE_ADDRESS`
-///   is not blank, and its port is published. A blank address means the console is not
+/// - The server command line is applied last, as it is by RustFS. `--address`,
+///   `--console-address`, `--access-key`, `--access-key-file`, `--secret-key`,
+///   `--secret-key-file`, `--region`, and `--console-enable` take the place of the
+///   variable each one is bound to. A key given as a flag replaces the other form of
+///   that key. Flags are read from the command in `/proc/1/cmdline`, such as one set
+///   with [`ImageExt::with_cmd`](testcontainers::ImageExt::with_cmd).
+/// - The region comes from `RUSTFS_REGION` or, when that is unset, `MINIO_REGION`.
+///   `--region` takes precedence over both.
+/// - The console is reported when `RUSTFS_CONSOLE_ENABLE` is true or unset, which matches
+///   the RustFS default, `RUSTFS_CONSOLE_ADDRESS` is not blank, and its port is published. A blank address means the console is not
 ///   listening. A container that publishes only the S3 port has no console endpoint.
 ///
 /// The environment, the server command line, and any credential files are read by
@@ -325,8 +333,7 @@ impl RustFSConnectionInfo {
     ) -> Result<Self, RustFSConnectionError> {
         let environ = exec_stdout_async(container, ["cat", "/proc/1/environ"]).await?;
         let cmdline = exec_stdout_async(container, ["cat", "/proc/1/cmdline"]).await?;
-        let settings = Settings::from_env(&parse_environ(&environ))?;
-        let region = resolved_region(settings.region, &cmdline)?;
+        let settings = Settings::from_env(&parse_environ(&environ), &parse_cmdline(&cmdline))?;
 
         let access_key = match settings.access_key.file() {
             Some((variable, path)) => {
@@ -354,7 +361,7 @@ impl RustFSConnectionInfo {
             console_endpoint,
             access_key,
             secret_key,
-            region,
+            settings.region,
         ))
     }
 
@@ -363,8 +370,7 @@ impl RustFSConnectionInfo {
     pub fn from_container(container: &Container<RustFS>) -> Result<Self, RustFSConnectionError> {
         let environ = exec_stdout_sync(container, ["cat", "/proc/1/environ"])?;
         let cmdline = exec_stdout_sync(container, ["cat", "/proc/1/cmdline"])?;
-        let settings = Settings::from_env(&parse_environ(&environ))?;
-        let region = resolved_region(settings.region, &cmdline)?;
+        let settings = Settings::from_env(&parse_environ(&environ), &parse_cmdline(&cmdline))?;
 
         let access_key = match settings.access_key.file() {
             Some((variable, path)) => {
@@ -392,7 +398,7 @@ impl RustFSConnectionInfo {
             console_endpoint,
             access_key,
             secret_key,
-            region,
+            settings.region,
         ))
     }
 
@@ -576,13 +582,21 @@ struct Settings {
 }
 
 impl Settings {
-    fn from_env(env: &HashMap<String, String>) -> Result<Self, RustFSConnectionError> {
-        let env = apply_external_credential_mapping(env);
+    /// Resolves the settings from the container environment and server command line.
+    ///
+    /// The order follows RustFS startup: the `MINIO_` copy comes first, then a command
+    /// line flag replaces the environment variable it is bound to.
+    fn from_env(
+        env: &HashMap<String, String>,
+        args: &[String],
+    ) -> Result<Self, RustFSConnectionError> {
+        let mut env = apply_external_env_mapping(env);
+        apply_command_line(&mut env, args)?;
         let api_port = address_port(&env, "RUSTFS_ADDRESS", API_PORT)?;
-        let console_port = if env
+        let console_enabled = env
             .get("RUSTFS_CONSOLE_ENABLE")
-            .is_some_and(|value| is_truthy(value))
-        {
+            .is_none_or(|value| is_truthy(value));
+        let console_port = if console_enabled {
             match env.get("RUSTFS_CONSOLE_ADDRESS") {
                 Some(address) if address.trim().is_empty() => None,
                 _ => Some(address_port(&env, "RUSTFS_CONSOLE_ADDRESS", CONSOLE_PORT)?),
@@ -615,19 +629,28 @@ impl Settings {
     }
 }
 
-/// Copies `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, and their `_FILE` forms onto the
-/// `RUSTFS_` names when those names are unset.
+/// Settings that RustFS 1.0.7 copies from `MINIO_<suffix>` to `RUSTFS_<suffix>` when
+/// the `RUSTFS_` name is unset, limited to the ones this module reads. The full list is
+/// `EXTERNAL_COMPATIBLE_SUFFIXES` in `crates/utils/src/envs.rs`. `ROOT_USER` and
+/// `ROOT_PASSWORD` are also in that list and are resolved as aliases by `KeySource`.
+const MINIO_ALIASED_SUFFIXES: [&str; 7] = [
+    "ACCESS_KEY",
+    "ACCESS_KEY_FILE",
+    "ADDRESS",
+    "CONSOLE_ADDRESS",
+    "REGION",
+    "SECRET_KEY",
+    "SECRET_KEY_FILE",
+];
+
+/// Copies the `MINIO_` forms of [`MINIO_ALIASED_SUFFIXES`] onto the `RUSTFS_` names when
+/// those names are unset.
 ///
-/// RustFS 1.0.7 does this in the server process, so `/proc/1/environ` still has
-/// the original `MINIO_` names. An existing `RUSTFS_` value is left in place.
-fn apply_external_credential_mapping(env: &HashMap<String, String>) -> HashMap<String, String> {
+/// RustFS does this in the server process, so `/proc/1/environ` still has the original
+/// `MINIO_` names. An existing `RUSTFS_` value is left in place.
+fn apply_external_env_mapping(env: &HashMap<String, String>) -> HashMap<String, String> {
     let mut mapped = env.clone();
-    for suffix in [
-        "ACCESS_KEY",
-        "ACCESS_KEY_FILE",
-        "SECRET_KEY",
-        "SECRET_KEY_FILE",
-    ] {
+    for suffix in MINIO_ALIASED_SUFFIXES {
         let canonical = format!("RUSTFS_{suffix}");
         if mapped.contains_key(&canonical) {
             continue;
@@ -700,48 +723,75 @@ fn parse_cmdline(cmdline: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Uses `--region` from the server command when it is present.
+/// Server flags that take a value, with the variable RustFS binds each one to.
 ///
-/// RustFS 1.0.7 defines `--region` with `env = "RUSTFS_REGION"`, and the flag
-/// wins. A flag without a usable value is reported instead of the environment
-/// region, because that command does not start with the environment region.
-fn resolved_region(env_region: String, cmdline: &[u8]) -> Result<String, RustFSConnectionError> {
-    match region_from_args(&parse_cmdline(cmdline))? {
-        Some(region) => Ok(region),
-        None => Ok(env_region),
-    }
-}
+/// RustFS 1.0.7 declares these with clap in `rustfs/src/config/cli.rs`, where a flag
+/// overrides its `env` variable. `--console-enable` takes no value and is handled
+/// separately.
+const VALUE_FLAGS: [(&str, &str); 7] = [
+    ("--address", "RUSTFS_ADDRESS"),
+    ("--console-address", "RUSTFS_CONSOLE_ADDRESS"),
+    ("--access-key", "RUSTFS_ACCESS_KEY"),
+    ("--access-key-file", "RUSTFS_ACCESS_KEY_FILE"),
+    ("--secret-key", "RUSTFS_SECRET_KEY"),
+    ("--secret-key-file", "RUSTFS_SECRET_KEY_FILE"),
+    ("--region", "RUSTFS_REGION"),
+];
 
-fn region_from_args(args: &[String]) -> Result<Option<String>, RustFSConnectionError> {
+/// Applies the server flags in `args` on top of `env`.
+///
+/// `args[0]` is the program path. Parsing stops at `--`. A key given as a flag replaces
+/// the other form of that key, because RustFS accepts only one of `--access-key` and
+/// `--access-key-file`, and likewise for the secret key. A flag that is missing its value
+/// is reported, since RustFS does not start with it.
+fn apply_command_line(
+    env: &mut HashMap<String, String>,
+    args: &[String],
+) -> Result<(), RustFSConnectionError> {
     let mut args = args.iter().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--" {
             break;
         }
-        let value = if let Some(value) = arg.strip_prefix("--region=") {
-            Some(value.to_owned())
-        } else if arg == "--region" {
-            match args.next() {
-                Some(value) if value != "--" => Some(value.clone()),
-                _ => None,
+        if arg == "--console-enable" {
+            env.insert("RUSTFS_CONSOLE_ENABLE".to_owned(), "true".to_owned());
+            continue;
+        }
+        let Some((flag, variable, inline)) = VALUE_FLAGS.iter().find_map(|(flag, variable)| {
+            if arg == flag {
+                Some((*flag, *variable, None))
+            } else {
+                arg.strip_prefix(flag)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .map(|value| (*flag, *variable, Some(value)))
             }
-        } else {
+        }) else {
             continue;
         };
-        let Some(value) = value else {
-            return Err(RustFSConnectionError::UnsupportedConfiguration {
-                reason: "`--region` has no value".to_owned(),
-            });
+        let value = match inline {
+            Some(value) => value,
+            None => match args.next() {
+                Some(value) if value != "--" => value,
+                _ => {
+                    return Err(RustFSConnectionError::UnsupportedConfiguration {
+                        reason: format!("`{flag}` has no value"),
+                    })
+                }
+            },
         };
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(RustFSConnectionError::UnsupportedConfiguration {
-                reason: "`--region` has no value".to_owned(),
-            });
+        let other_form = match variable {
+            "RUSTFS_ACCESS_KEY" => Some("RUSTFS_ACCESS_KEY_FILE"),
+            "RUSTFS_ACCESS_KEY_FILE" => Some("RUSTFS_ACCESS_KEY"),
+            "RUSTFS_SECRET_KEY" => Some("RUSTFS_SECRET_KEY_FILE"),
+            "RUSTFS_SECRET_KEY_FILE" => Some("RUSTFS_SECRET_KEY"),
+            _ => None,
+        };
+        if let Some(other_form) = other_form {
+            env.remove(other_form);
         }
-        return Ok(Some(value.to_owned()));
+        env.insert(variable.to_owned(), value.to_owned());
     }
-    Ok(None)
+    Ok(())
 }
 
 fn parse_environ(environ: &[u8]) -> HashMap<String, String> {
@@ -1078,6 +1128,14 @@ mod tests {
         Ok(())
     }
 
+    fn settings_from(env: &HashMap<String, String>) -> Result<Settings, RustFSConnectionError> {
+        Settings::from_env(env, &[])
+    }
+
+    fn command(cmdline: &[u8]) -> Vec<String> {
+        parse_cmdline(cmdline)
+    }
+
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
             .iter()
@@ -1087,7 +1145,7 @@ mod tests {
 
     #[test]
     fn settings_default_to_the_typed_configuration() -> Result<(), RustFSConnectionError> {
-        let settings = Settings::from_env(&env_map(&RustFS::default()))?;
+        let settings = settings_from(&env_map(&RustFS::default()))?;
         assert_eq!(
             settings,
             Settings {
@@ -1103,7 +1161,7 @@ mod tests {
             .with_credentials("typed-access", "typed-secret")
             .with_region("eu-west-1")
             .with_console_enabled(false);
-        let settings = Settings::from_env(&env_map(&typed))?;
+        let settings = settings_from(&env_map(&typed))?;
         assert_eq!(settings.console_port, None);
         assert_eq!(
             settings.access_key,
@@ -1119,7 +1177,7 @@ mod tests {
 
     #[test]
     fn settings_follow_environment_overrides() -> Result<(), RustFSConnectionError> {
-        let settings = Settings::from_env(&env(&[
+        let settings = settings_from(&env(&[
             ("RUSTFS_ADDRESS", "[::]:9100"),
             ("RUSTFS_CONSOLE_ADDRESS", "0.0.0.0:9101"),
             ("RUSTFS_CONSOLE_ENABLE", "TRUE"),
@@ -1144,7 +1202,7 @@ mod tests {
         );
         assert_eq!(settings.region, "ap-south-1");
 
-        let settings = Settings::from_env(&env(&[
+        let settings = settings_from(&env(&[
             ("RUSTFS_ACCESS_KEY", " direct-key "),
             ("RUSTFS_ROOT_USER", "root-user"),
             ("MINIO_ROOT_PASSWORD", "minio-password"),
@@ -1162,7 +1220,7 @@ mod tests {
         );
         assert_eq!(settings.region, DEFAULT_REGION);
 
-        let settings = Settings::from_env(&env(&[
+        let settings = settings_from(&env(&[
             ("MINIO_ACCESS_KEY", "minio-access"),
             ("MINIO_SECRET_KEY_FILE", "/run/secrets/minio_secret"),
             ("RUSTFS_ROOT_USER", "root-user"),
@@ -1184,7 +1242,7 @@ mod tests {
         assert_eq!(settings.console_port, None);
         assert_eq!(settings.api_port, API_PORT);
 
-        let settings = Settings::from_env(&env(&[
+        let settings = settings_from(&env(&[
             ("RUSTFS_ACCESS_KEY", "canonical-access"),
             ("MINIO_ACCESS_KEY", "mapped-access"),
             ("MINIO_SECRET_KEY", "mapped-secret"),
@@ -1201,6 +1259,130 @@ mod tests {
     }
 
     #[test]
+    fn console_is_enabled_unless_the_environment_turns_it_off() -> Result<(), RustFSConnectionError>
+    {
+        let settings = settings_from(&HashMap::new())?;
+        assert_eq!(settings.console_port, Some(CONSOLE_PORT));
+
+        let settings = settings_from(&env(&[("RUSTFS_CONSOLE_ADDRESS", ":9101")]))?;
+        assert_eq!(settings.console_port, Some(ContainerPort::Tcp(9101)));
+
+        let settings = settings_from(&env(&[("RUSTFS_CONSOLE_ENABLE", "false")]))?;
+        assert_eq!(settings.console_port, None);
+
+        let settings = Settings::from_env(
+            &env(&[("RUSTFS_CONSOLE_ENABLE", "false")]),
+            &command(b"/usr/bin/rustfs\0--console-enable\0/data\0"),
+        )?;
+        assert_eq!(settings.console_port, Some(CONSOLE_PORT));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_copy_minio_address_and_region() -> Result<(), RustFSConnectionError> {
+        let settings = settings_from(&env(&[
+            ("MINIO_ADDRESS", ":9100"),
+            ("MINIO_CONSOLE_ADDRESS", ":9101"),
+            ("MINIO_REGION", "eu-north-1"),
+            ("RUSTFS_CONSOLE_ENABLE", "true"),
+        ]))?;
+        assert_eq!(settings.api_port, ContainerPort::Tcp(9100));
+        assert_eq!(settings.console_port, Some(ContainerPort::Tcp(9101)));
+        assert_eq!(settings.region, "eu-north-1");
+
+        let settings = settings_from(&env(&[
+            ("RUSTFS_ADDRESS", ":9200"),
+            ("MINIO_ADDRESS", ":9100"),
+            ("RUSTFS_REGION", "ap-south-1"),
+            ("MINIO_REGION", "eu-north-1"),
+        ]))?;
+        assert_eq!(settings.api_port, ContainerPort::Tcp(9200));
+        assert_eq!(settings.region, "ap-south-1");
+        Ok(())
+    }
+
+    #[test]
+    fn command_line_flags_override_the_environment() -> Result<(), RustFSConnectionError> {
+        let environ = env(&[
+            ("RUSTFS_ADDRESS", ":9000"),
+            ("RUSTFS_REGION", "us-east-1"),
+            ("RUSTFS_ACCESS_KEY", "env-access"),
+            ("RUSTFS_SECRET_KEY", "env-secret"),
+            ("RUSTFS_CONSOLE_ENABLE", "false"),
+        ]);
+        let args = command(
+            b"/usr/bin/rustfs\0--address\0:9100\0--console-address=:9101\0--console-enable\0\
+              --region\0eu-west-1\0--access-key\0cli-access\0\
+              --secret-key-file=/run/secrets/secret\0/data\0",
+        );
+        let settings = Settings::from_env(&environ, &args)?;
+        assert_eq!(settings.api_port, ContainerPort::Tcp(9100));
+        assert_eq!(settings.console_port, Some(ContainerPort::Tcp(9101)));
+        assert_eq!(settings.region, "eu-west-1");
+        assert_eq!(
+            settings.access_key,
+            KeySource::Value("cli-access".to_owned())
+        );
+        assert_eq!(
+            settings.secret_key,
+            KeySource::File {
+                variable: "RUSTFS_SECRET_KEY_FILE",
+                path: "/run/secrets/secret".to_owned(),
+            }
+        );
+
+        let settings = Settings::from_env(&environ, &command(b"/usr/bin/rustfs\0/data\0"))?;
+        assert_eq!(settings.api_port, API_PORT);
+        assert_eq!(settings.console_port, None);
+        assert_eq!(settings.region, "us-east-1");
+        assert_eq!(
+            settings.access_key,
+            KeySource::Value("env-access".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn command_line_flags_follow_the_minio_copy() -> Result<(), RustFSConnectionError> {
+        let environ = env(&[("MINIO_ACCESS_KEY", "minio-access")]);
+        let args = command(b"/usr/bin/rustfs\0--access-key-file\0/run/secrets/access\0/data\0");
+        let settings = Settings::from_env(&environ, &args)?;
+        assert_eq!(
+            settings.access_key,
+            KeySource::File {
+                variable: "RUSTFS_ACCESS_KEY_FILE",
+                path: "/run/secrets/access".to_owned(),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn command_line_parsing_stops_at_the_separator() -> Result<(), RustFSConnectionError> {
+        let args = command(b"/usr/bin/rustfs\0/data\0--\0--region\0eu-west-1\0");
+        let settings = Settings::from_env(&HashMap::new(), &args)?;
+        assert_eq!(settings.region, DEFAULT_REGION);
+        Ok(())
+    }
+
+    #[test]
+    fn command_line_flag_without_a_value_is_reported() {
+        for cmdline in [
+            &b"/usr/bin/rustfs\0--region\0"[..],
+            b"/usr/bin/rustfs\0--region\0--\0/data\0",
+        ] {
+            let error = Settings::from_env(&HashMap::new(), &command(cmdline)).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    RustFSConnectionError::UnsupportedConfiguration { .. }
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn settings_reject_unusable_values() {
         for (variable, value) in [
             ("RUSTFS_ADDRESS", "9000"),
@@ -1208,7 +1390,7 @@ mod tests {
             ("RUSTFS_ACCESS_KEY", "  "),
             ("MINIO_ROOT_PASSWORD", ""),
         ] {
-            let error = Settings::from_env(&env(&[(variable, value)])).unwrap_err();
+            let error = settings_from(&env(&[(variable, value)])).unwrap_err();
             assert!(
                 matches!(
                     error,
@@ -1219,7 +1401,12 @@ mod tests {
             );
         }
         // The console address is only read when the console is enabled.
-        assert!(Settings::from_env(&env(&[("RUSTFS_CONSOLE_ADDRESS", "bad")])).is_ok());
+        assert!(settings_from(&env(&[
+            ("RUSTFS_CONSOLE_ENABLE", "false"),
+            ("RUSTFS_CONSOLE_ADDRESS", "bad")
+        ]))
+        .is_ok());
+        assert!(settings_from(&env(&[("RUSTFS_CONSOLE_ADDRESS", "bad")])).is_err());
     }
 
     #[test]
@@ -1240,37 +1427,6 @@ mod tests {
         assert_eq!(
             http_url("127.0.0.1:9000".parse().unwrap()),
             "http://127.0.0.1:9000"
-        );
-        assert_eq!(
-            resolved_region(DEFAULT_REGION.to_owned(), b"/usr/bin/rustfs\0/data\0").unwrap(),
-            DEFAULT_REGION
-        );
-        assert_eq!(
-            resolved_region(
-                DEFAULT_REGION.to_owned(),
-                b"/usr/bin/rustfs\0--region\0eu-west-1\0/data\0"
-            )
-            .unwrap(),
-            "eu-west-1"
-        );
-        assert_eq!(
-            resolved_region(
-                DEFAULT_REGION.to_owned(),
-                b"/usr/bin/rustfs\0--region=ap-south-1\0/data\0"
-            )
-            .unwrap(),
-            "ap-south-1"
-        );
-        assert!(
-            resolved_region(DEFAULT_REGION.to_owned(), b"/usr/bin/rustfs\0--region\0").is_err()
-        );
-        assert_eq!(
-            resolved_region(
-                DEFAULT_REGION.to_owned(),
-                b"/usr/bin/rustfs\0/data\0--\0--region\0eu-west-1\0"
-            )
-            .unwrap(),
-            DEFAULT_REGION
         );
         assert_eq!(
             published(Err(EndpointError::PortNotPublished { port: CONSOLE_PORT })).unwrap(),
@@ -1380,6 +1536,86 @@ mod tests {
             connection.credentials(),
             &RustFSCredentials::new("minio-user", "minio-password")
         );
+        assert_s3_access(&connection).await
+    }
+
+    #[tokio::test]
+    async fn connection_info_reads_minio_credentials(
+    ) -> Result<(), Box<dyn std::error::Error + 'static>> {
+        let node = RustFS::default()
+            .with_env_var("MINIO_ACCESS_KEY", "minio-access-key")
+            .with_env_var("MINIO_SECRET_KEY", "minio-secret-key")
+            .start()
+            .await?;
+        let connection = RustFSConnectionInfo::from_async_container(&node).await?;
+
+        assert_eq!(
+            connection.credentials(),
+            &RustFSCredentials::new("minio-access-key", "minio-secret-key")
+        );
+        assert_s3_access(&connection).await
+    }
+
+    #[tokio::test]
+    async fn connection_info_reads_credential_flags(
+    ) -> Result<(), Box<dyn std::error::Error + 'static>> {
+        let node = RustFS::default()
+            .with_credentials("env-access-key", "env-secret-key")
+            .with_cmd([
+                "--access-key",
+                "flag-access-key",
+                "--secret-key",
+                "flag-secret-key",
+                "/data",
+            ])
+            .start()
+            .await?;
+        let connection = RustFSConnectionInfo::from_async_container(&node).await?;
+
+        assert_eq!(
+            connection.credentials(),
+            &RustFSCredentials::new("flag-access-key", "flag-secret-key")
+        );
+        assert_s3_access(&connection).await
+    }
+
+    #[tokio::test]
+    async fn connection_info_reads_credential_file_flag(
+    ) -> Result<(), Box<dyn std::error::Error + 'static>> {
+        let node = RustFS::default()
+            .with_copy_to(
+                "/run/secrets/rustfs_secret_key",
+                b"flag-file-secret\n".to_vec(),
+            )
+            .with_cmd([
+                "--access-key=flag-access-key",
+                "--secret-key-file",
+                "/run/secrets/rustfs_secret_key",
+                "/data",
+            ])
+            .start()
+            .await?;
+        let connection = RustFSConnectionInfo::from_async_container(&node).await?;
+
+        assert_eq!(
+            connection.credentials(),
+            &RustFSCredentials::new("flag-access-key", "flag-file-secret")
+        );
+        assert_s3_access(&connection).await
+    }
+
+    #[tokio::test]
+    async fn connection_info_with_blank_console_address(
+    ) -> Result<(), Box<dyn std::error::Error + 'static>> {
+        let node = RustFS::default()
+            .with_env_var("RUSTFS_CONSOLE_ADDRESS", "")
+            .start()
+            .await?;
+        assert!(node.image().console_enabled());
+        assert!(node.get_endpoint(CONSOLE_PORT).await.is_ok());
+
+        let connection = RustFSConnectionInfo::from_async_container(&node).await?;
+        assert_eq!(connection.console_endpoint(), None);
         assert_s3_access(&connection).await
     }
 
