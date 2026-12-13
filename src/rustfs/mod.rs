@@ -269,6 +269,8 @@ impl Image for RustFS {
 /// as well as the typed [`RustFS`] settings:
 ///
 /// - The API and console ports come from `RUSTFS_ADDRESS` and `RUSTFS_CONSOLE_ADDRESS`.
+///   `MINIO_ADDRESS`, `MINIO_CONSOLE_ADDRESS`, and `MINIO_REGION` supply those values
+///   when the `RUSTFS_` name is unset, the same copy that applies to the keys below.
 /// - Each key comes from `RUSTFS_ACCESS_KEY` or `RUSTFS_SECRET_KEY`, or the file named
 ///   by its `_FILE` variant. `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, and their `_FILE`
 ///   forms supply that value when the `RUSTFS_` name is unset, which is the copy
@@ -577,7 +579,7 @@ struct Settings {
 
 impl Settings {
     fn from_env(env: &HashMap<String, String>) -> Result<Self, RustFSConnectionError> {
-        let env = apply_external_credential_mapping(env);
+        let env = apply_external_env_mapping(env);
         let api_port = address_port(&env, "RUSTFS_ADDRESS", API_PORT)?;
         let console_port = if env
             .get("RUSTFS_CONSOLE_ENABLE")
@@ -615,19 +617,28 @@ impl Settings {
     }
 }
 
-/// Copies `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, and their `_FILE` forms onto the
-/// `RUSTFS_` names when those names are unset.
+/// Settings that RustFS 1.0.7 copies from `MINIO_<suffix>` to `RUSTFS_<suffix>` when
+/// the `RUSTFS_` name is unset, limited to the ones this module reads. The full list is
+/// `EXTERNAL_COMPATIBLE_SUFFIXES` in `crates/utils/src/envs.rs`. `ROOT_USER` and
+/// `ROOT_PASSWORD` are also in that list and are resolved as aliases by `KeySource`.
+const MINIO_ALIASED_SUFFIXES: [&str; 7] = [
+    "ACCESS_KEY",
+    "ACCESS_KEY_FILE",
+    "ADDRESS",
+    "CONSOLE_ADDRESS",
+    "REGION",
+    "SECRET_KEY",
+    "SECRET_KEY_FILE",
+];
+
+/// Copies the `MINIO_` forms of [`MINIO_ALIASED_SUFFIXES`] onto the `RUSTFS_` names when
+/// those names are unset.
 ///
-/// RustFS 1.0.7 does this in the server process, so `/proc/1/environ` still has
-/// the original `MINIO_` names. An existing `RUSTFS_` value is left in place.
-fn apply_external_credential_mapping(env: &HashMap<String, String>) -> HashMap<String, String> {
+/// RustFS does this in the server process, so `/proc/1/environ` still has the original
+/// `MINIO_` names. An existing `RUSTFS_` value is left in place.
+fn apply_external_env_mapping(env: &HashMap<String, String>) -> HashMap<String, String> {
     let mut mapped = env.clone();
-    for suffix in [
-        "ACCESS_KEY",
-        "ACCESS_KEY_FILE",
-        "SECRET_KEY",
-        "SECRET_KEY_FILE",
-    ] {
+    for suffix in MINIO_ALIASED_SUFFIXES {
         let canonical = format!("RUSTFS_{suffix}");
         if mapped.contains_key(&canonical) {
             continue;
@@ -1197,6 +1208,29 @@ mod tests {
             settings.secret_key,
             KeySource::Value("mapped-secret".to_owned())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_copy_minio_address_and_region() -> Result<(), RustFSConnectionError> {
+        let settings = Settings::from_env(&env(&[
+            ("MINIO_ADDRESS", ":9100"),
+            ("MINIO_CONSOLE_ADDRESS", ":9101"),
+            ("MINIO_REGION", "eu-north-1"),
+            ("RUSTFS_CONSOLE_ENABLE", "true"),
+        ]))?;
+        assert_eq!(settings.api_port, ContainerPort::Tcp(9100));
+        assert_eq!(settings.console_port, Some(ContainerPort::Tcp(9101)));
+        assert_eq!(settings.region, "eu-north-1");
+
+        let settings = Settings::from_env(&env(&[
+            ("RUSTFS_ADDRESS", ":9200"),
+            ("MINIO_ADDRESS", ":9100"),
+            ("RUSTFS_REGION", "ap-south-1"),
+            ("MINIO_REGION", "eu-north-1"),
+        ]))?;
+        assert_eq!(settings.api_port, ContainerPort::Tcp(9200));
+        assert_eq!(settings.region, "ap-south-1");
         Ok(())
     }
 
